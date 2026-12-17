@@ -1186,12 +1186,15 @@
         this.peers = new Set([this.tabId]);
         this.channel = 'BroadcastChannel' in window ? new BroadcastChannel('chess_link_editorial_v2') : null;
         this.cloudReady = false;
-        this.unsubscribeRoom = null;
-        this.activeRoom = null;
-        this.lastAppliedUpdatedAt = 0;
-        this.presenceTimer = null;
-        this.activeSeats = { w: false, b: false };
-        this.mySeat = 'w';
+      this.relayReady = false;
+      this.relaySocket = null;
+      this.relayQueue = [];
+      this.unsubscribeRoom = null;
+      this.activeRoom = null;
+      this.lastAppliedUpdatedAt = 0;
+      this.presenceTimer = null;
+      this.activeSeats = { w: false, b: false };
+      this.mySeat = 'w';
 
         if (this.channel) {
           this.channel.onmessage = (e) => this.handleLocalMessage(e.data);
@@ -1213,9 +1216,111 @@
       async connectCloud() {
         const db = await initCloudSync();
         this.cloudReady = Boolean(db && cloudUser);
-        this.onEvent({ type: 'connection', cloud: this.cloudReady, peers: this.peers.size });
+        if (!this.cloudReady) {
+          this.connectRelay();
+        }
+        this.onEvent({
+          type: 'connection',
+          cloud: this.cloudReady,
+          relay: this.relayReady,
+          peers: this.peers.size
+        });
         if (this.cloudReady && this.activeRoom) {
           this.subscribeRoom(this.activeRoom, this.mySeat);
+        }
+      }
+
+      connectRelay() {
+        if (this.relaySocket && (this.relaySocket.readyState === WebSocket.OPEN || this.relaySocket.readyState === WebSocket.CONNECTING)) {
+          return;
+        }
+        try {
+          const ws = new WebSocket('wss://socketsbay.com/wss/v2/1/demo/');
+          this.relaySocket = ws;
+
+          ws.onopen = () => {
+            this.relayReady = true;
+            this.onEvent({
+              type: 'connection',
+              cloud: this.cloudReady,
+              relay: this.relayReady,
+              peers: this.peers.size
+            });
+            while (this.relayQueue.length > 0) {
+              const queued = this.relayQueue.shift();
+              try {
+                ws.send(JSON.stringify(queued));
+              } catch (_) {}
+            }
+            if (this.activeRoom) {
+              this.emitRelay({ type: 'request-state', room: this.activeRoom, seat: this.mySeat });
+            }
+          };
+
+          ws.onmessage = (event) => {
+            try {
+              const msg = JSON.parse(event.data);
+              if (!msg || msg.sender === this.tabId) return;
+              if (msg.room && this.activeRoom && msg.room !== this.activeRoom) return;
+
+              if (msg.type === 'state' && msg.room && msg.state) {
+                const updatedAt = Number(msg.updatedAt || msg.at || Date.now());
+                if (updatedAt <= this.lastAppliedUpdatedAt) return;
+                this.lastAppliedUpdatedAt = updatedAt;
+                try {
+                  localStorage.setItem(`chess_state_${msg.room}`, JSON.stringify(msg.state));
+                } catch (_) {}
+                this.onEvent({ type: 'state', room: msg.room, state: msg.state, source: 'remote' });
+              } else if (msg.type === 'presence' && msg.room && msg.seat) {
+                if (msg.seat === 'w' || msg.seat === 'b') {
+                  this.activeSeats[msg.seat] = true;
+                  this.onEvent({ type: 'presence', seats: { ...this.activeSeats } });
+                }
+              } else if (msg.type === 'request-state' && msg.room === this.activeRoom) {
+                this.emitRelay({
+                  type: 'state',
+                  room: this.activeRoom,
+                  state: null,
+                  updatedAt: this.lastAppliedUpdatedAt || Date.now(),
+                  replyOnly: true
+                });
+                this.onEvent({ type: 'sync-request', room: this.activeRoom });
+              }
+            } catch (_) {}
+          };
+
+          ws.onclose = () => {
+            this.relayReady = false;
+            this.onEvent({
+              type: 'connection',
+              cloud: this.cloudReady,
+              relay: this.relayReady,
+              peers: this.peers.size
+            });
+            setTimeout(() => this.connectRelay(), 3000);
+          };
+
+          ws.onerror = () => {
+            this.relayReady = false;
+          };
+        } catch (_) {
+          this.relayReady = false;
+        }
+      }
+
+      emitRelay(payload) {
+        const msg = {
+          ...payload,
+          sender: this.tabId,
+          at: Date.now()
+        };
+        if (this.relaySocket && this.relaySocket.readyState === WebSocket.OPEN) {
+          try {
+            this.relaySocket.send(JSON.stringify(msg));
+          } catch (_) {}
+        } else {
+          if (this.relayQueue.length > 25) this.relayQueue.shift();
+          this.relayQueue.push(msg);
         }
       }
 
@@ -1234,7 +1339,11 @@
       }
 
       async publishPresence(room, seat) {
-        if (!this.cloudReady || !cloudUser || !room || (seat !== 'w' && seat !== 'b')) return;
+        if (!room || (seat !== 'w' && seat !== 'b')) return;
+        this.activeSeats[seat] = true;
+        this.emitRelay({ type: 'presence', room, seat });
+
+        if (!this.cloudReady || !cloudUser) return;
         const ref = this.presenceDocRef(room, seat);
         if (!ref) return;
         try {
@@ -1253,11 +1362,11 @@
           this.presenceTimer = null;
         }
         this.mySeat = seat;
-        if (!this.cloudReady || !room || (seat !== 'w' && seat !== 'b')) return;
+        if (!room || (seat !== 'w' && seat !== 'b')) return;
         this.publishPresence(room, seat);
         this.presenceTimer = setInterval(() => {
           this.publishPresence(room, seat);
-        }, 5000);
+        }, 4500);
       }
 
       subscribeRoom(room, seat = 'w') {
@@ -1268,13 +1377,13 @@
         this.activeRoom = room;
         this.mySeat = seat;
         this.activeSeats = { w: seat === 'w', b: seat === 'b' };
+        this.onEvent({ type: 'presence', seats: { ...this.activeSeats } });
+        this.startPresenceHeartbeat(room, seat);
+        this.emitRelay({ type: 'request-state', room, seat });
 
         if (!this.cloudReady || !room) {
-          this.onEvent({ type: 'presence', seats: { ...this.activeSeats } });
           return;
         }
-
-        this.startPresenceHeartbeat(room, seat);
 
         const ref = this.roomDocRef(room);
         if (!ref) return;
@@ -1365,13 +1474,14 @@
 
       async saveAndBroadcast(room, state) {
         if (!room) return;
-        const now = Date.now();
+        const now = Math.max(Date.now(), (this.lastAppliedUpdatedAt || 0) + 1);
         this.lastAppliedUpdatedAt = now;
 
         try {
           localStorage.setItem(`chess_state_${room}`, JSON.stringify(state));
         } catch (_) {}
-        this.emitLocal({ type: 'state', room, state });
+        this.emitLocal({ type: 'state', room, state, updatedAt: now });
+        this.emitRelay({ type: 'state', room, state, updatedAt: now });
 
         if (this.cloudReady) {
           try {
@@ -1379,6 +1489,7 @@
             if (ref) {
               await setDoc(ref, {
                 ...serializeStateForCloud(state),
+                updatedAt: now,
                 sender: this.tabId
               });
             }
@@ -1461,6 +1572,7 @@
       toastTimer: null,
       cloudActive: false,
       sandboxed: false,
+      relayActive: false,
       seatsOnline: { w: true, b: false },
 
       async init() {
@@ -1476,15 +1588,23 @@
             this.updateSyncBadge(evt.count);
           } else if (evt.type === 'connection') {
             this.cloudActive = evt.cloud;
-            if (this.cloudActive && this.room) {
+            this.relayActive = Boolean(evt.relay);
+            if ((this.cloudActive || this.relayActive) && this.room) {
               this.sync.subscribeRoom(this.room, this.seat);
               this.sync.saveAndBroadcast(this.room, this.state);
             }
             this.updateSyncBadge(evt.peers);
+          } else if (evt.type === 'sync-request' && evt.room === this.room) {
+            this.sync.saveAndBroadcast(this.room, this.state);
           } else if (evt.type === 'presence') {
             this.seatsOnline = evt.seats || { w: false, b: false };
             this.renderPresence();
           } else if (evt.type === 'state' && evt.room === this.room) {
+            const incomingPlies = Array.isArray(evt.state?.history) ? evt.state.history.length : 0;
+            const currentPlies = Array.isArray(this.state?.history) ? this.state.history.length : 0;
+            if (incomingPlies < currentPlies && evt.state?.fullmove === 1 && !evt.state?.resignedBy) {
+              return;
+            }
             this.state = evt.state;
             this.clearSelection();
             this.render();
@@ -1509,6 +1629,8 @@
         if (!el) return;
         const tabLabel = `${peerCount} ${peerCount === 1 ? 'tab' : 'tabs'}`;
         if (this.cloudActive) {
+          el.textContent = `• Cross-device cloud • ${tabLabel}`;
+        } else if (this.relayActive) {
           el.textContent = `• Cross-device live • ${tabLabel}`;
         } else if (this.sandboxed) {
           el.textContent = `• Preview mode • ${tabLabel}`;
@@ -1618,7 +1740,7 @@
           return;
         }
 
-        if (!this.cloudActive) {
+        if (!this.cloudActive && !this.relayActive) {
           await this.sync.connectCloud();
         }
 
